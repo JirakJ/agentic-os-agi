@@ -70,9 +70,8 @@ LANG_CMDS: dict[str, dict[str, str]] = {
 }
 
 
-def sh(cmd: str, cwd: Path, timeout: int) -> tuple[int, str, int]:
-    """Run a shell step with a hard timeout. Returns (rc, tail_of_output, duration_ms)."""
-    t0 = time.time()
+def run(cmd: str, cwd: Path, timeout: int) -> tuple[int, str, str]:
+    """Run a shell step with a hard timeout. Returns (rc, stdout, stderr), both complete."""
     env = dict(os.environ, JJ_HOOK_ACTIVE="preflight")  # never re-trigger agent hooks
     try:
         # Shell is required: the LANG table and preflight.toml carry shell snippets
@@ -82,12 +81,18 @@ def sh(cmd: str, cwd: Path, timeout: int) -> tuple[int, str, int]:
         # nosemgrep: python.lang.security.audit.subprocess-shell-true.subprocess-shell-true
         r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True,
                            timeout=timeout, env=env)
-        out = (r.stdout + "\n" + r.stderr).strip()
-        return r.returncode, out[-2000:], int((time.time() - t0) * 1000)
+        return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
-        return 124, f"timeout after {timeout}s", int((time.time() - t0) * 1000)
+        return 124, "", f"timeout after {timeout}s"
     except Exception as e:  # tool spawn failure
-        return 127, str(e), int((time.time() - t0) * 1000)
+        return 127, "", str(e)
+
+
+def sh(cmd: str, cwd: Path, timeout: int) -> tuple[int, str, int]:
+    """Run a shell step for a human to read. Returns (rc, tail_of_output, duration_ms)."""
+    t0 = time.time()
+    rc, stdout, stderr = run(cmd, cwd, timeout)
+    return rc, (stdout + "\n" + stderr).strip()[-2000:], int((time.time() - t0) * 1000)
 
 
 def load_config(root: Path) -> dict:
@@ -189,16 +194,17 @@ def step_sast(work: Path, root: Path, cfg: dict) -> tuple[str, str]:
 def step_deps(work: Path, cfg: dict) -> tuple[str, str]:
     if not shutil.which("osv-scanner"):
         return ("red" if cfg["security"]["strict"] else "skipped", "osv-scanner not installed")
-    rc, out, _ = sh("osv-scanner scan --format json -r .", work, cfg["budgets"]["deps_s"])
+    # The report is JSON on stdout: the shortened, merged output of sh() cannot be parsed.
+    rc, report, log = run("osv-scanner scan --format json -r .", work, cfg["budgets"]["deps_s"])
     if rc in (124, 127):
-        return ("red" if cfg["security"]["strict"] else "skipped", out[:200])
+        return ("red" if cfg["security"]["strict"] else "skipped", (log or report)[:200])
     # osv-scanner has NO scan-time severity flag: gate on CVSS from JSON ourselves.
     threshold = float(cfg["security"]["fail_on_cvss"])
     try:
-        start = out.find("{")
-        data = json.loads(out[start:]) if start >= 0 else {}
-    except Exception:
-        return ("pass" if rc == 0 else "fail", out[-800:])
+        data = json.loads(report)
+    except ValueError:
+        # 128: nothing to scan. Anything else without a report is a scanner error.
+        return ("pass" if rc in (0, 128) else "fail", (report + "\n" + log).strip()[-800:])
     blocking: list[str] = []
     for res in data.get("results", []) or []:
         for pkg in res.get("packages", []) or []:
