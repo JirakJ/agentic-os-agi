@@ -16,6 +16,8 @@ total_s = 600
 [commands]                    # override auto-detected commands; run inside the staged-tree export
 # build = "uv sync --frozen"
 # test  = "uv run pytest -x -q"
+# gate_test = "uv run pytest -x -q tests/unit"   # what test-gate runs after edits (25 s) and at Stop (160 s)
+#                                               # when `test` is too slow; preflight always runs `test`
 # lint  = "uv run ruff check --select E,F ."
 # smoke = "uv run python -c 'import mypkg'"
 

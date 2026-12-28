@@ -33,7 +33,7 @@ the suite it started keeps running in the background.
 ## Considered Options
 
 1. Append the user tool directories to PATH, add an optional `[commands].gate_test`, and end the
-   whole process group when the budget expires
+   whole suite when the budget expires
 2. Append to PATH and raise the Stop budget above the slowest suite
 3. Use absolute tool paths in each repo's `preflight.toml`
 
@@ -45,8 +45,9 @@ Option 1.
   so a file there cannot shadow a system tool.
 * Both test gates run `[commands].gate_test` when it exists and `[commands].test` otherwise. The
   commit gate ignores the new key and still runs `[commands].test`.
-* `nodegate` starts the vendored script in its own process group and kills that group on expiry or
-  when the dispatcher terminates the wrapper.
+* `nodegate` starts the vendored script in its own session and kills the whole session on expiry or
+  when the dispatcher terminates the wrapper. A process group would not do: `swift test` and
+  `timeout` leave the group they were started in.
 
 Rejected: option 2 for the reason given in ADR-0029; option 3 because `preflight.toml` is shared
 with CI, where the paths differ.
@@ -56,5 +57,9 @@ with CI, where the paths differ.
 * Good: a missing PATH entry no longer looks like a failing suite
 * Good: a repo can have a gate of seconds and a commit check of minutes at the same time
 * Neutral: repos without `gate_test` run the same command as before
+* Neutral: PATH applies to every hook of the plugin. A semgrep or osv-scanner installed only in
+  `~/.local/bin` was skipped by `security-gate` until now and is used from this version on
+* Neutral: the per-edit gate runs `gate_test` too, and the dispatcher ends it after 25 s without a
+  verdict; a command between 25 and 160 s is therefore enforced at Stop only
 * Risk: a repo can declare a trivially green `gate_test`. Accepted as in ADR-0029; the commit gate
   and CI do not read the key

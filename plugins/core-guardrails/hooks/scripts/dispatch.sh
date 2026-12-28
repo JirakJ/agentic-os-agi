@@ -5,7 +5,10 @@
 # short-circuits (first block wins). Exit 2 from a sub-hook propagates (hard block via
 # stderr). Any dispatcher failure fails OPEN - a broken hook must never break the session.
 set -uo pipefail
-export PATH="/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"
+# A fixed PATH, so a session's environment cannot swap the tools the gates rely on. The
+# user's own tool directories come last: a repo's test command finds uv or cargo there,
+# but nothing in them can shadow a system tool (ADR-0031).
+export PATH="/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin${HOME:+:$HOME/.local/bin:$HOME/.cargo/bin}"
 
 # Recursion guard: headless/preflight children of a hook must not re-trigger hooks.
 if [ -n "${JJ_HOOK_ACTIVE:-}" ]; then exit 0; fi
