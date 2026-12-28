@@ -112,8 +112,8 @@
       "description": "Production gates: commit-integrity attestation, security, no-placeholder, ship lockstep, telemetry, self-evolution meta-skills (skill-forge, guardrail-forge).",
       "category": "governance",
       "strict": true,
-      "ref": "v4.0.1",
-      "sha": "4f61669c5867ded644344eae6ebbee88ba51f041"
+      "ref": "v4.0.2",
+      "sha": "57d00cb4d1b0cf0bbf80aadf364b30a84f63bdf3"
     },
     {
       "name": "memory-fabric",
