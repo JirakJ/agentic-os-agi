@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""test-gate: after a source edit, run the repo's scoped test command (from preflight.toml
-[commands].test). On failure emit decision=block so Claude fixes forward immediately.
+"""test-gate: after a source edit, run the repo's scoped test command (from preflight.toml:
+[commands].gate_test when the repo has one, otherwise .test - the same choice as the Stop
+gate, ADR-0031). On failure emit decision=block so Claude fixes forward immediately.
 Debounced per session+file (60s). enforce = run tests; dryrun = advisory reminder only."""
 import json
 import pathlib
@@ -20,7 +21,8 @@ def _test_cmd(root: pathlib.Path) -> str | None:
     try:
         import tomllib
         data = tomllib.loads(cfg.read_text(encoding="utf-8"))
-        return (data.get("commands") or {}).get("test")
+        commands = data.get("commands") or {}
+        return commands.get("gate_test") or commands.get("test")
     except Exception:
         return None
 
@@ -59,7 +61,7 @@ def main() -> None:
         telem.emit("gate_fired", sid, hook=GATE, decision="advisory", path=path)
         cc.allow()  # silent in dry-run: preflight covers the commit boundary
     try:
-        # Shell is required: `cmd` is the `commands.test` shell snippet from the repo's own
+        # Shell is required: `cmd` is the test command, a shell snippet from the repo's own
         # preflight.toml, not an argv list. Running it is the point of this gate, and the
         # test command it names already executes that repo's code. See ADR-0005.
         # nosemgrep: python.lang.security.audit.subprocess-shell-true.subprocess-shell-true

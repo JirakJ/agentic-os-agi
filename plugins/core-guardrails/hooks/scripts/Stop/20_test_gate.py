@@ -16,8 +16,9 @@ from lib import cc, nodegate
 
 GATE = "test-gate"
 VENDOR = pathlib.Path(__file__).resolve().parent / "vendor" / "test-gate.mjs"
-TIMEOUT_S = 160  # full suite run; keep the marketplace's own repo on a scoped
-                  # preflight.toml [commands].test if it needs longer than this
+TIMEOUT_S = 160  # full suite run; a repo that needs longer names a fast command in
+                  # preflight.toml [commands].gate_test and keeps .test for the commit gate.
+                  # The per-edit gate runs the same command within the dispatcher's 25 s
 
 def main() -> None:
     nodegate.run(GATE, VENDOR, sys.stdin.read(), TIMEOUT_S)

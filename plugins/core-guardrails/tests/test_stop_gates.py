@@ -9,6 +9,9 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
+
+import pytest
 
 HOOKS = pathlib.Path(__file__).resolve().parent.parent / "hooks" / "scripts"
 DISPATCH = HOOKS / "dispatch.sh"
@@ -198,3 +201,162 @@ def test_test_gate_failing_scoped_command_still_blocks(tmp_path):
                      timeout=60)
     assert r.returncode == 2
     assert "TEST GATE FAILED" in r.stderr
+
+
+# ---- test-gate: user-installed tools, the fast gate command and its timeout (ADR-0031) ----
+
+POST_GATE = HOOKS / "PostToolUse" / "10_test_gate.py"
+
+
+def _repo_with_commands(tmp_path: pathlib.Path, **commands: str) -> pathlib.Path:
+    repo = make_repo(tmp_path)
+    lines = "\n".join(f'{key} = "{cmd}"' for key, cmd in commands.items())
+    (repo / "preflight.toml").write_text(f'languages = ["python"]\n\n[commands]\n{lines}\n')
+    return repo
+
+
+def _user_tool(tmp_path: pathlib.Path, name: str, body: str) -> dict:
+    """A tool installed the way uv is: only in ~/.local/bin of a throwaway HOME."""
+    tool = tmp_path / "home" / ".local" / "bin" / name
+    tool.parent.mkdir(parents=True, exist_ok=True)
+    tool.write_text(f"#!/bin/sh\n{body}\n")
+    tool.chmod(0o755)
+    return {"HOME": str(tmp_path / "home"), "JJ_GATE_TEST_GATE": "enforce",
+            "JJ_GATE_SECURITY_GATE": "off", "JJ_GATE_I18N_COMPLETE": "off"}
+
+
+def test_dispatch_finds_tools_in_the_users_local_bin(tmp_path):
+    env = _user_tool(tmp_path, "jj-suite", "exit 0")
+    r = run_dispatch(_repo_with_commands(tmp_path, test="jj-suite"), tmp_path, env)
+    assert r.returncode == 0, (tmp_path / "state" / "hook.log").read_text()
+
+
+def test_dispatch_still_blocks_when_the_users_tool_reports_a_red_suite(tmp_path):
+    env = _user_tool(tmp_path, "jj-suite", "echo one test failed; exit 3")
+    r = run_dispatch(_repo_with_commands(tmp_path, test="jj-suite"), tmp_path, env)
+    assert r.returncode == 2
+    assert "one test failed" in (tmp_path / "state" / "hook.log").read_text()
+
+
+def test_users_local_bin_cannot_shadow_a_system_tool(tmp_path):
+    env = _user_tool(tmp_path, "uname", "exit 9")
+    r = run_dispatch(_repo_with_commands(tmp_path, test="uname"), tmp_path, env)
+    assert r.returncode == 0, (tmp_path / "state" / "hook.log").read_text()
+
+
+def test_stop_gate_prefers_gate_test_over_the_full_suite(tmp_path):
+    repo = _repo_with_commands(tmp_path, test="exit 7", gate_test="true")
+    payload = {"session_id": "t", "cwd": str(repo), "stop_hook_active": False}
+    r = run_wrapper("20_test_gate.py", payload, tmp_path, {"JJ_GATE_TEST_GATE": "enforce"})
+    assert r.returncode == 0, r.stderr
+
+
+def test_stop_gate_blocks_on_a_red_gate_test(tmp_path):
+    repo = _repo_with_commands(tmp_path, test="true", gate_test="exit 3")
+    payload = {"session_id": "t", "cwd": str(repo), "stop_hook_active": False}
+    r = run_wrapper("20_test_gate.py", payload, tmp_path, {"JJ_GATE_TEST_GATE": "enforce"})
+    assert r.returncode == 2
+    assert "TEST GATE FAILED" in r.stderr
+
+
+def _edit(repo: pathlib.Path, tmp_path: pathlib.Path) -> subprocess.CompletedProcess:
+    payload = {"session_id": "t", "cwd": str(repo), "tool_name": "Edit",
+               "tool_input": {"file_path": str(repo / "app.py")}}
+    return run_wrapper(str(POST_GATE), payload, tmp_path, {"JJ_GATE_TEST_GATE": "enforce"})
+
+
+def test_per_edit_gate_runs_the_same_gate_test(tmp_path):
+    r = _edit(_repo_with_commands(tmp_path, test="exit 7", gate_test="true"), tmp_path)
+    assert '"block"' not in r.stdout
+
+
+def test_per_edit_gate_blocks_on_a_red_gate_test(tmp_path):
+    r = _edit(_repo_with_commands(tmp_path, test="true", gate_test="exit 3"), tmp_path)
+    assert '"block"' in r.stdout
+
+
+def test_both_gates_read_the_commands_of_the_repos_own_template(tmp_path):
+    """preflight.toml.example puts a comment after [commands]; the Stop reader has to cope."""
+    template = (HOOKS.parents[3] / "preflight.toml.example").read_text()
+    header = next(ln for ln in template.splitlines() if ln.startswith("[commands]"))
+    assert "#" in header
+    repo = make_repo(tmp_path)
+    (repo / "preflight.toml").write_text(template.replace(
+        header, f'{header}\ntest = "true"\ngate_test = "exit 3"'))
+    payload = {"session_id": "t", "cwd": str(repo), "stop_hook_active": False}
+    r = run_wrapper("20_test_gate.py", payload, tmp_path, {"JJ_GATE_TEST_GATE": "enforce"})
+    assert r.returncode == 2 and "TEST GATE FAILED" in r.stderr
+    assert '"block"' in _edit(repo, tmp_path).stdout
+
+
+def test_a_key_of_a_later_commented_section_is_not_the_gate_command(tmp_path):
+    repo = _repo_with_commands(tmp_path, test="true")
+    with (repo / "preflight.toml").open("a") as f:
+        f.write('\n[other]  # not commands\ngate_test = "exit 3"\n')
+    payload = {"session_id": "t", "cwd": str(repo), "stop_hook_active": False}
+    r = run_wrapper("20_test_gate.py", payload, tmp_path, {"JJ_GATE_TEST_GATE": "enforce"})
+    assert r.returncode == 0, r.stderr
+
+
+PLAIN_SUITE = "echo $$ > suite.pid; sleep 60"
+# `swift test` and `timeout` leave the process group they were started in; so does this one.
+OWN_GROUP_SUITE = f"'{sys.executable}' suite.py"
+
+
+def _slow_gate(tmp_path: pathlib.Path, budget: int,
+               suite: str) -> tuple[subprocess.Popen, pathlib.Path]:
+    """The Stop gate over a suite that notes its pid and then runs for a minute."""
+    repo = _repo_with_commands(tmp_path, test=suite)
+    (repo / "suite.py").write_text(
+        "import os, time\nos.setpgid(0, 0) if os.getpgrp() != os.getpid() else None\n"
+        "open('suite.pid', 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    code = ("import pathlib, sys\nfrom lib import nodegate\n"
+            f"nodegate.run('test-gate', pathlib.Path({str(STOP_DIR / 'vendor' / 'test-gate.mjs')!r}), "
+            f"sys.stdin.read(), {budget})")
+    env = dict(os.environ, PYTHONPATH=str(HOOKS), JJ_HOME=str(tmp_path / "state"),
+               JJ_VAULT_ROOT=str(tmp_path / "novault"), JJ_GATE_TEST_GATE="enforce")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    proc.stdin.write(json.dumps({"session_id": "t", "cwd": str(repo), "stop_hook_active": False}))
+    proc.stdin.close()
+    proc.stdin = None
+    return proc, repo / "suite.pid"
+
+
+def _wait_for(condition, seconds: float = 10) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _assert_ended(pid: int) -> None:
+    def gone() -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+    if not _wait_for(gone, 3):
+        os.kill(pid, 9)
+        raise AssertionError("the suite outlived the gate that started it")
+
+
+@pytest.mark.parametrize("suite", [PLAIN_SUITE, OWN_GROUP_SUITE], ids=["plain", "own-group"])
+def test_a_timed_out_suite_does_not_keep_running(tmp_path, suite):
+    proc, pid_file = _slow_gate(tmp_path, 3, suite)
+    out, _ = proc.communicate(timeout=30)
+    assert proc.returncode == 0 and "timed out" in out
+    _assert_ended(int(pid_file.read_text()))
+
+
+@pytest.mark.parametrize("suite", [PLAIN_SUITE, OWN_GROUP_SUITE], ids=["plain", "own-group"])
+def test_a_suite_ends_when_the_dispatcher_terminates_the_gate(tmp_path, suite):
+    proc, pid_file = _slow_gate(tmp_path, 60, suite)
+    assert _wait_for(lambda: pid_file.exists() and pid_file.read_text().strip())
+    proc.terminate()
+    proc.communicate(timeout=10)
+    assert proc.returncode == 143
+    _assert_ended(int(pid_file.read_text()))

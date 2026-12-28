@@ -22,12 +22,81 @@ that gracefully on its own and exits 0.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from lib import cc, gates, telem
+
+
+def _session_members(leader: int) -> list[int]:
+    """Live processes of the session `leader` started, without the leader itself."""
+    try:
+        listing = subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    members = []
+    for pid in map(int, listing.stdout.split()):
+        try:
+            if pid != leader and os.getsid(pid) == leader:
+                members.append(pid)
+        except OSError:  # gone in the meantime, or not ours to look at
+            continue
+    return members
+
+
+def _kill_session(leader: int) -> None:
+    """SIGKILL the leader's process group, then whatever else is left of its session.
+
+    The group alone is not enough: `swift test` and `timeout` move into groups of their own.
+    A process that starts a session of its own escapes. The leader must not be reaped yet,
+    so that its pid still names this session and no other.
+    """
+    try:
+        os.killpg(leader, signal.SIGKILL)
+    except OSError:
+        pass
+    for _ in range(20):  # again until nothing is left: a member may fork during the listing
+        members = _session_members(leader)
+        if not members:
+            return
+        for pid in members:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.02)
+
+
+def _run_session(argv: list[str], stdin: str, timeout: int) -> subprocess.CompletedProcess:
+    """subprocess.run with a timeout that ends everything the script started, not just node.
+
+    The scripts run a scanner or a whole test suite through a shell. Killing only node would
+    leave that suite running after the gate has given up on it, so the script gets a session
+    of its own and the session is killed as one (ADR-0031). The dispatcher's `timeout`
+    signals its own group, which no longer contains the script - hence the SIGTERM handler.
+    """
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+    def on_term(signum: int, _frame: object) -> None:
+        _kill_session(proc.pid)
+        sys.exit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, on_term)
+    try:
+        out, err = proc.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_session(proc.pid)
+        proc.wait()
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 def run(gate: str, vendor: Path, raw_stdin: str, timeout: int) -> None:
@@ -51,8 +120,7 @@ def run(gate: str, vendor: Path, raw_stdin: str, timeout: int) -> None:
         cc.system_message(f"{gate}: node is not on PATH - Stop-level check skipped.")
 
     try:
-        r = subprocess.run([node, str(vendor)], input=raw_stdin, capture_output=True,
-                           text=True, timeout=timeout)
+        r = _run_session([node, str(vendor)], raw_stdin, timeout)
     except subprocess.TimeoutExpired:
         telem.emit("gate_fired", sid, hook=gate, decision="advisory", reason="timeout")
         cc.system_message(f"{gate}: scan timed out after {timeout}s - not blocking Stop; "
