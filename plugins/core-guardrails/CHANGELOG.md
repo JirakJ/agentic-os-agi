@@ -2,6 +2,12 @@
 
 Derived from Conventional Commits by git-cliff. Do not edit by hand.
 
+## 4.0.2 — 2026-12-28
+
+### Fixes
+
+- **hook/test-gate**: Find user-installed tools and run a repo's fast command (ADR-0031)
+
 ## 4.0.1 — 2026-10-27
 
 ### Chores
